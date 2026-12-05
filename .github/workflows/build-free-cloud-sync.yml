@@ -19,7 +19,7 @@ name: Build free cloud-sync
         type: boolean
         default: true
       build_android:
-        description: "同时编译 Android APK（自动生成证书签名）"
+        description: "同时编译 Android APK（使用固定签名）"
         type: boolean
         default: true
       publish_release:
@@ -156,6 +156,9 @@ jobs:
     if: ${{ inputs.build_android }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    env:
+      # Public certificate fingerprint; the private key stays in Actions secrets.
+      ANDROID_RELEASE_CERT_SHA256: af2d32bcf0efda88e467b3883a8f9adbe9b718263abb805f955b30e69303aebf
 
     steps:
       - name: Checkout
@@ -255,30 +258,27 @@ jobs:
           echo "Checking build.gradle.kts for signingConfigs..."
           grep "signingConfigs" src-tauri/gen/android/app/build.gradle.kts
 
-      - name: Generate and configure Release Signing Key
+      - name: Configure fixed Android release signing
         working-directory: ${{ env.APP_DIR }}
+        env:
+          ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          KEYSTORE_DIR="$RUNNER_TEMP/keystore"
-          mkdir -p "$KEYSTORE_DIR"
-          KEYSTORE="$KEYSTORE_DIR/readest-release.jks"
+          : "${ANDROID_RELEASE_KEYSTORE_B64:?Missing Android release keystore secret}"
+          : "${ANDROID_RELEASE_KEYSTORE_PASSWORD:?Missing Android release keystore password secret}"
+          umask 077
+          KEYSTORE="$RUNNER_TEMP/readest-release.p12"
+          printf '%s' "$ANDROID_RELEASE_KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          CERT_SHA256=$(keytool -exportcert -alias readest -keystore "$KEYSTORE" \
+            -storetype PKCS12 -storepass:env ANDROID_RELEASE_KEYSTORE_PASSWORD | sha256sum | cut -d ' ' -f 1)
+          if [ "$CERT_SHA256" != "$ANDROID_RELEASE_CERT_SHA256" ]; then
+            echo '::error::The keystore does not match the fixed Android release certificate.'
+            exit 1
+          fi
+          printf 'keyAlias=readest\npassword=%s\nstoreFile=%s\n' "$ANDROID_RELEASE_KEYSTORE_PASSWORD" "$KEYSTORE" > src-tauri/gen/android/keystore.properties
 
-          echo "Generating standard Release Keystore (2048-bit RSA, 10000 days)..."
-          keytool -genkeypair -v \
-            -keystore "$KEYSTORE" \
-            -alias readest \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -storepass readest123 \
-            -keypass readest123 \
-            -dname "CN=Readest, OU=Readest, O=Readest, C=US"
-
-          printf 'keyAlias=readest\npassword=readest123\nstoreFile=%s\n' "$KEYSTORE" > src-tauri/gen/android/keystore.properties
-          cp src-tauri/gen/android/keystore.properties src-tauri/gen/android/app/keystore.properties || true
-          echo "Configured src-tauri/gen/android/keystore.properties successfully."
-
-      - name: Build Android APK (release, auto-signed)
+      - name: Build Android APK (release)
         working-directory: ${{ env.APP_DIR }}
         env:
           ANDROID_HOME: ${{ env.ANDROID_HOME }}
@@ -311,7 +311,13 @@ jobs:
           set -euo pipefail
           APK="dist/Readest-free-cloud-sync.apk"
           APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
-          "$APKSIGNER" verify --verbose "$APK"
+          SIGNER_SHA256=$("$APKSIGNER" verify --verbose --print-certs "$APK" |
+            awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($2)}')
+          if [ "$SIGNER_SHA256" != "$ANDROID_RELEASE_CERT_SHA256" ]; then
+            echo '::error::APK does not match the fixed Android release certificate.'
+            exit 1
+          fi
+          echo 'APK matches the fixed Android release certificate.'
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
@@ -381,7 +387,7 @@ jobs:
               test -s release-assets/Readest-free-cloud-sync.apk
               ASSETS+=(release-assets/Readest-free-cloud-sync.apk)
               echo '- Android ARM64：`Readest-free-cloud-sync.apk`（已签名）'
-              echo '- Android 旧版使用不同签名，升级时请先备份阅读数据，再卸载旧版后安装。'
+              echo '- 从临时签名版（v0.12.26-free 或更早）升级时，请先备份阅读数据，再卸载旧版后安装。使用固定签名的版本之间可以覆盖升级。'
             fi
           } > release-notes.md
 
