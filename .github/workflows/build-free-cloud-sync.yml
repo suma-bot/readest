@@ -64,6 +64,9 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Allow long paths in cargo git checkouts
+        run: git config --global core.longpaths true
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -188,6 +191,8 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android NDK & platforms
         run: |
@@ -254,6 +259,7 @@ jobs:
           # Restore tracked files (build.gradle.kts with signingConfigs, AndroidManifest with storage permissions)
           cp -r /tmp/gen-backup/android/* src-tauri/gen/android/
           git checkout src-tauri/gen/android || true
+          bash scripts/fetch-neutts-android.sh
 
           echo "Checking build.gradle.kts for signingConfigs..."
           grep "signingConfigs" src-tauri/gen/android/app/build.gradle.kts
